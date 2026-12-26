@@ -2511,6 +2511,41 @@ jobs:
             && echo "✅ site-zip artifact $SITE_ARTIFACT_ID purged after successful deploy" \
             || echo '::warning::purge failed (non-fatal) — the 1-day retention floor will reclaim the artifact'
 
+      - name: Notify Teaching room (Matrix)
+        # TCH-27: single fail-safe publication notice per successful deploy.
+        # Gate mirrors the purge step: fires only when the site rsync actually
+        # succeeded (delete events / DEPLOY_SKIP / PR runs send nothing).
+        # URL formula copied from "Emit card.json" (CARD_URL is local to that
+        # step, not exported): REPO/SUBPATH arrive via GITHUB_ENV.
+        if: success() && steps.rsync-deploy.outcome == 'success'
+        continue-on-error: true
+        env:
+          MATRIX_TOKEN: ${{ secrets.MATRIX_TEACHING_TOKEN }}
+          MATRIX_ROOM_ID: ${{ vars.MATRIX_TEACHING_ROOM_ID }}
+          TEACHING_BASE_URL: ${{ secrets.TEACHING_BASE_URL }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MATRIX_TOKEN:-}" ] || [ -z "${MATRIX_ROOM_ID:-}" ]; then
+            echo "::notice::Matrix notification skipped: MATRIX_TEACHING_TOKEN (secret) or MATRIX_TEACHING_ROOM_ID (variable) not set (OPS-69 pending)."
+            exit 0
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          SLUG="${GITHUB_REPOSITORY//\//-}"
+          TXN="tch27-${SLUG}-${GITHUB_RUN_ID}-deploy-static"
+          SERVER="https://matrix.famillebruno.net:8443"
+          CARD_BASE="${TEACHING_BASE_URL:-https://bruno.univ-tln.fr/teaching-material}"
+          URL="${CARD_BASE%/}/${REPO}/${SUBPATH}/"
+          BODY="📚 ${REPO_NAME} — ${GITHUB_REF_NAME} @ ${SHORT_SHA} → ${URL}"
+          ESC="${BODY//\\/\\\\}"; ESC="${ESC//\"/\\\"}"
+          PAYLOAD="{\"body\":\"${ESC}\",\"msgtype\":\"m.text\"}"
+          HTTP="$(curl -sS --connect-timeout 5 --max-time 20 -o /dev/null -w '%{http_code}' -X PUT -H "Authorization: Bearer ${MATRIX_TOKEN}" -H 'Content-Type: application/json' -d "$PAYLOAD" "${SERVER}/_matrix/client/v3/rooms/${MATRIX_ROOM_ID}/send/m.room.message/${TXN}" || echo 000)"
+          if [ "$HTTP" = "200" ]; then
+            echo "::notice::Matrix notification sent (txn ${TXN}, HTTP ${HTTP})."
+          else
+            echo "::warning::Matrix notification failed (HTTP ${HTTP}); publication unaffected."
+          fi
+
   trigger-catalog:
     needs: [render]
     if: success()
