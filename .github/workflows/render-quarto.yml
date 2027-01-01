@@ -83,6 +83,11 @@ on:
         required: false
         type: number
         default: 3
+      instrumentation:
+        description: 'TCH-22 capture instrumentation (evidence path, NOT a fix): `all` or a comma subset of {chrome-stderr, chrome-internal, procmon, netmon}. Empty (default) = OFF, HARD zero behaviour change: no hang-forensics/captures dir, no DOCKER_ARGS mutation, no launcher wrapper, no extra log line beyond the baseline. ON = the scripts/render-sidecar.sh capture unit emits the CAPTURE-ON banner, writes hang-forensics/captures/pre.bash, appends BASH_ENV + EBPRO_CAPTURE_DIR + CAPTURE_* to DOCKER_ARGS (same shell as `docker run`), the in-container pre.bash swaps the chrome-headless-shell launcher behind a capture wrapper (fail-closed on a non-unique glob) and polls nothing itself, and a bounded host-side poller watches hang-forensics/captures/pre.bash-ran (5 s interval, 120 s hard cap) emitting ::warning::CAPTURE-NOOP when the seam never fires. Unknown tokens warn and are ignored. strace is NOT used (host docker argv unchanged: no --cap-add SYS_PTRACE).'
+        required: false
+        type: string
+        default: ''
       freeze:
         description: 'v1.3.25: enable the cell-output freeze cache (restore/save of _freeze + .quarto under actions/cache scope quarto-freeze, keyed by image digest + quarto version + content snapshot). Runtime opt-in is an UNTRACKED root _metadata.yml (execute.freeze: auto) written on non-PR runs. v1.3.27: default switched to FALSE — pins must not silently adopt the freeze machinery; wrappers opt in explicitly with `freeze: true`. Set false (default) to force full cold execution.'
         required: false
@@ -507,6 +512,12 @@ jobs:
           HANG_MINUTES: ${{ inputs.hang-detection-minutes }}
           HANG_ACTION: ${{ inputs.hang-action }}
           HANG_EXT_MAX: ${{ inputs.hang-max-extensions }}
+          # TCH-22: capture instrumentation umbrella input, hoisted to the step
+          # env EXACTLY like the HANG_* trio above — the run-block stays
+          # expression-free and scripts/render-sidecar.sh (sourced below) reads
+          # EBPRO_INSTRUMENTATION as a plain env var. Empty (default) = OFF:
+          # the capture unit is then a strict no-op (zero behaviour change).
+          EBPRO_INSTRUMENTATION: ${{ inputs.instrumentation }}
         run: |
           RENDER_CONTAINER="quarto-render-${RUN_ID}"
           # docker-run args. Base env and the dind mapping are UNCONDITIONAL.

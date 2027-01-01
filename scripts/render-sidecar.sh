@@ -349,3 +349,318 @@ if [ -n "$HANG_MIN" ] && [ "$HANG_MIN" != "0" ]; then
   WATCHDOG_PID=$!
 fi
 # <<< WATCHDOG-END
+
+# --- TCH-22: capture instrumentation (evidence path, NOT a fix) ----------------
+# Input: EBPRO_INSTRUMENTATION — the workflow_call input `instrumentation`,
+# hoisted to the render step env EXACTLY like HANG_* (the run-block stays
+# expression-free). This file is sourced by the render step, so the parse
+# below sees the step env, and DOCKER_ARGS (built earlier in the run-block)
+# is in scope: the -e args appended here reach the `docker run` invocation.
+#   OFF (empty)  = HARD ZERO-BEHAVIOUR-CHANGE: no captures dir, no DOCKER_ARGS
+#                  mutation, no poller, no log line (baseline unchanged).
+#   ON           = `all` or a comma subset of {chrome-stderr, chrome-internal,
+#                  procmon, netmon}: banner CAPTURE-ON, hang-forensics/captures/
+#                  + pre.bash written to the workspace, six -e env vars
+#                  appended to DOCKER_ARGS, and a BOUNDED background poller
+#                  watching hang-forensics/captures/pre.bash-ran.
+# The workspace is bind-mounted at /workdir (workflow: -v "$GITHUB_WORKSPACE":
+# /workdir), so the host-written pre.bash reaches the container at
+# /workdir/hang-forensics/captures/pre.bash through BASH_ENV — the primary
+# precmd seam (P2-3: the guarded explicit-source shape
+# `[ -n "$EBPRO_CAPTURE_PRECMD" ] && source "$EBPRO_CAPTURE_PRECMD"` applies
+# ONLY where an explicit-source seam exists; the workflow `bash -lc ... quarto
+# render` line carries none and is deliberately NOT touched — next-run-only
+# per P1-2).
+# strace arm: the host docker argv must NOT change (no --cap-add SYS_PTRACE),
+# so procmon degrades to container-side /proc polling and netmon to the
+# chrome-side --log-net-log attempt (open S4, support UNVERIFIED).
+# Every outcome uses a NEW marker: CAPTURE-ON / CAPTURE-ENGAGED / CAPTURE-NOOP
+# / CAPTURE-CONFIG / CAPTURE-PRE / CAPTURE-CHROME / CAPTURE-NETMON. No existing
+# marker (HANG-DETECTED, LIVE-KERNEL-*, ...) is modified.
+# >>> CAPTURE-BEGIN — extracted verbatim by the TCH-22 validation harness;
+#     do not reflow the sentinels.
+CAPTURE_CHROME_STDERR="${CAPTURE_CHROME_STDERR:-0}"
+CAPTURE_CHROME_INTERNAL="${CAPTURE_CHROME_INTERNAL:-0}"
+CAPTURE_PROCMON="${CAPTURE_PROCMON:-0}"
+CAPTURE_NETMON="${CAPTURE_NETMON:-0}"
+CAPTURE_UMBRELLA="${EBPRO_INSTRUMENTATION:-}"
+if [ -n "$CAPTURE_UMBRELLA" ]; then
+  case "$CAPTURE_UMBRELLA" in
+    all)
+      CAPTURE_CHROME_STDERR=1
+      CAPTURE_CHROME_INTERNAL=1
+      CAPTURE_PROCMON=1
+      CAPTURE_NETMON=1
+      ;;
+    *)
+      IFS=',' read -r -a CAPTURE_TOKENS <<< "$CAPTURE_UMBRELLA"
+      for CAPTURE_TOK in "${CAPTURE_TOKENS[@]}"; do
+        CAPTURE_TOK="${CAPTURE_TOK#"${CAPTURE_TOK%%[![:space:]]*}"}"
+        CAPTURE_TOK="${CAPTURE_TOK%"${CAPTURE_TOK##*[![:space:]]}"}"
+        case "$CAPTURE_TOK" in
+          '')
+            ;;
+          chrome-stderr)
+            CAPTURE_CHROME_STDERR=1
+            ;;
+          chrome-internal)
+            CAPTURE_CHROME_INTERNAL=1
+            ;;
+          procmon)
+            CAPTURE_PROCMON=1
+            ;;
+          netmon)
+            CAPTURE_NETMON=1
+            ;;
+          all)
+            CAPTURE_CHROME_STDERR=1
+            CAPTURE_CHROME_INTERNAL=1
+            CAPTURE_PROCMON=1
+            CAPTURE_NETMON=1
+            ;;
+          *)
+            echo "::warning::CAPTURE-CONFIG: unknown instrumentation token '$CAPTURE_TOK' in EBPRO_INSTRUMENTATION='$CAPTURE_UMBRELLA' — ignored; valid tokens: all, chrome-stderr, chrome-internal, procmon, netmon"
+            ;;
+        esac
+      done
+      ;;
+  esac
+fi
+CAPTURE_KNOBS=""
+if [ "$CAPTURE_CHROME_STDERR" = "1" ]; then CAPTURE_KNOBS="${CAPTURE_KNOBS:+$CAPTURE_KNOBS,}chrome-stderr"; fi
+if [ "$CAPTURE_CHROME_INTERNAL" = "1" ]; then CAPTURE_KNOBS="${CAPTURE_KNOBS:+$CAPTURE_KNOBS,}chrome-internal"; fi
+if [ "$CAPTURE_PROCMON" = "1" ]; then CAPTURE_KNOBS="${CAPTURE_KNOBS:+$CAPTURE_KNOBS,}procmon"; fi
+if [ "$CAPTURE_NETMON" = "1" ]; then CAPTURE_KNOBS="${CAPTURE_KNOBS:+$CAPTURE_KNOBS,}netmon"; fi
+if [ -n "$CAPTURE_KNOBS" ]; then
+  echo "CAPTURE-ON knobs=$CAPTURE_KNOBS"
+  CAPTURE_DIR="$GITHUB_WORKSPACE/hang-forensics/captures"
+  if ! mkdir -p "$CAPTURE_DIR" 2>/dev/null; then
+    echo "::warning::CAPTURE-CONFIG: could not create $CAPTURE_DIR — capture instrumentation disabled for this run (the render is unaffected)"
+  else
+    if cat > "$CAPTURE_DIR/pre.bash" <<'EBPRO_CAPTURE_PRE_EOF'
+#!/bin/sh
+# eBpro TCH-22 capture precmd — written by the render-sidecar.sh capture unit
+# to hang-forensics/captures/pre.bash in the workspace and delivered to the
+# render container as /workdir/hang-forensics/captures/pre.bash via
+# `-e BASH_ENV=...` on `docker run`. Sourced by the container's `bash -lc` —
+# and by EVERY later non-interactive bash in the container (bash cell engines
+# included), so each action below is idempotent and silent on success.
+# BEST-EFFORT CONTRACT: nothing here may abort the render — every step is
+# guarded, and a failure emits a ::warning::CAPTURE-PRE line then moves on.
+# The marker is written FIRST: it proves the BASH_ENV seam fired even if
+# everything after it fails (the host poller watches for it).
+CAPTURE_DIR="${EBPRO_CAPTURE_DIR:-/workdir/hang-forensics/captures}"
+mkdir -p "$CAPTURE_DIR" 2>/dev/null || true
+: > "$CAPTURE_DIR/pre.bash-ran" 2>/dev/null || true
+cap_warn() { echo "::warning::CAPTURE-PRE: $*" >&2; }
+CAPTURE_CHROME_STDERR="${CAPTURE_CHROME_STDERR:-0}"
+CAPTURE_CHROME_INTERNAL="${CAPTURE_CHROME_INTERNAL:-0}"
+CAPTURE_PROCMON="${CAPTURE_PROCMON:-0}"
+CAPTURE_NETMON="${CAPTURE_NETMON:-0}"
+
+# --- (1) chrome-headless-shell launcher swap (fail-closed: exactly 1 match) --
+CAP_N=0
+CAP_LAUNCHER=""
+for cap_f in /home/jovyan/.local/share/quarto/chrome-headless-shell/linux-*/chrome-headless-shell; do
+  [ -f "$cap_f" ] || continue
+  CAP_N=$(( CAP_N + 1 ))
+  CAP_LAUNCHER="$cap_f"
+done
+if [ "$CAP_N" -ne 1 ]; then
+  cap_warn "chrome launcher glob matched $CAP_N path(s) under /home/jovyan/.local/share/quarto/chrome-headless-shell/linux-*/chrome-headless-shell — expected exactly 1; launcher swap SKIPPED (fail-closed, no partial state)"
+elif [ -f "${CAP_LAUNCHER}.orig-eBpro" ]; then
+  : # already swapped by an earlier BASH_ENV source in this container (idempotent)
+elif ! cp -p "$CAP_LAUNCHER" "${CAP_LAUNCHER}.orig-eBpro" 2>/dev/null; then
+  cap_warn "could not back up launcher $CAP_LAUNCHER to .orig-eBpro — swap SKIPPED (no partial state)"
+else
+  if cat > "${CAP_LAUNCHER}.tmp-eBpro" <<'EBPRO_CHROME_WRAPPER_EOF'
+#!/bin/sh
+# eBpro TCH-22 chrome-headless-shell capture wrapper — written by pre.bash.
+# Chains to the backed-up original launcher (chrome-headless-shell.orig-eBpro)
+# and adds capture behaviour strictly gated on the CAPTURE_* env vars. POSIX
+# sh; depends on nothing outside the container image + the /workdir bind mount.
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ORIG="$DIR/chrome-headless-shell.orig-eBpro"
+REAL=""
+if [ -x "$DIR/chrome-headless-shell.real" ]; then
+  REAL="$DIR/chrome-headless-shell.real"
+else
+  for cand in "$DIR"/*.real; do
+    if [ -x "$cand" ]; then REAL="$cand"; break; fi
+  done
+fi
+CAPDIR="${EBPRO_CAPTURE_DIR:-/workdir/hang-forensics/captures}"
+CSTDERR="${CAPTURE_CHROME_STDERR:-0}"
+CINTERNAL="${CAPTURE_CHROME_INTERNAL:-0}"
+CNETMON="${CAPTURE_NETMON:-0}"
+cwarn() { echo "::warning::CAPTURE-CHROME: $*" >&2; }
+[ -d "$CAPDIR" ] || mkdir -p "$CAPDIR" 2>/dev/null || true
+if [ ! -x "$ORIG" ]; then
+  cwarn "backup launcher $ORIG missing — cannot chain to the original binary"
+  exit 127
+fi
+# CAPFLAGS is intentionally word-split at use sites: every flag is built from
+# fixed tokens plus space-free paths (/workdir/hang-forensics/captures).
+CAPFLAGS=""
+BIN="$ORIG"
+NETMON_ON=0
+if [ "$CINTERNAL" = "1" ]; then
+  # chrome-side internal logging: verbose chromium log to a capture file.
+  export CHROME_LOG_FILE="$CAPDIR/chrome-internal.log"
+  CAPFLAGS="$CAPFLAGS --enable-logging --v=1"
+fi
+if [ "$CNETMON" = "1" ]; then
+  if [ -f "$CAPDIR/netlog.unsupported" ]; then
+    # observable flag-drop recorded by a previous launch: fall back to the
+    # sibling .real binary WITHOUT the capture flags (never proactive).
+    if [ -n "$REAL" ]; then
+      BIN="$REAL"
+      echo "::warning::CAPTURE-NETMON-FALLBACK: exec-ing $REAL WITHOUT capture flags (observed --log-net-log flag-drop recorded at $CAPDIR/netlog.unsupported)" >&2
+    else
+      BIN="$ORIG"
+      echo "::warning::CAPTURE-NETMON-FALLBACK: flag-drop recorded but no .real sibling found — exec-ing the original launcher WITHOUT --log-net-log" >&2
+    fi
+  else
+    CAPFLAGS="$CAPFLAGS --log-net-log=$CAPDIR/netlog.json"
+    NETMON_ON=1
+  fi
+fi
+observe_netlog() {
+  # bounded 10 s observer: records ONLY an OBSERVABLE flag-drop (netlog.json
+  # absent after launch). Never blocks or kills the render.
+  (
+    sleep 10
+    [ -f "$CAPDIR/netlog.json" ] && exit 0
+    [ -f "$CAPDIR/netlog.unsupported" ] && exit 0
+    : > "$CAPDIR/netlog.unsupported" 2>/dev/null || true
+    if [ -n "$REAL" ]; then
+      echo "::warning::CAPTURE-NETMON: --log-net-log did not produce $CAPDIR/netlog.json within 10 s of launch — headless-shell appears to DROP the flag (open S4); subsequent launches exec $REAL WITHOUT capture flags (the current launch is left untouched)" >&2
+    else
+      echo "::warning::CAPTURE-NETMON: --log-net-log did not produce $CAPDIR/netlog.json within 10 s of launch — headless-shell appears to DROP the flag (open S4); no .real sibling found, so no fallback binary is available" >&2
+    fi
+  ) &
+}
+if [ "$CSTDERR" = "1" ]; then
+  # stderr tee: preserve pass-through to the original stderr and append a copy
+  # to chrome-stderr.log. FIFO keeps it POSIX sh (no bash process substitution).
+  LOGF="$CAPDIR/chrome-stderr.log"
+  FIFO="$CAPDIR/.chrome-stderr.$$.fifo"
+  if mkfifo "$FIFO" 2>/dev/null; then
+    tee -a "$LOGF" >&2 < "$FIFO" &
+    TEEPID=$!
+    "$BIN" $CAPFLAGS "$@" 2> "$FIFO" &
+    CHILD=$!
+    if [ "$NETMON_ON" = "1" ]; then observe_netlog; fi
+    trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT
+    RC=0
+    while :; do
+      wait "$CHILD"
+      RC=$?
+      kill -0 "$CHILD" 2>/dev/null || break
+    done
+    wait "$TEEPID" 2>/dev/null
+    rm -f "$FIFO"
+    exit "$RC"
+  fi
+  cwarn "mkfifo failed — stderr tee disabled, plain launcher exec"
+fi
+if [ "$NETMON_ON" = "1" ]; then
+  observe_netlog
+  "$BIN" $CAPFLAGS "$@" &
+  CHILD=$!
+  trap 'kill -TERM "$CHILD" 2>/dev/null' TERM INT
+  RC=0
+  while :; do
+    wait "$CHILD"
+    RC=$?
+    kill -0 "$CHILD" 2>/dev/null || break
+  done
+  exit "$RC"
+fi
+exec "$BIN" $CAPFLAGS "$@"
+EBPRO_CHROME_WRAPPER_EOF
+  then
+    if chmod 755 "${CAP_LAUNCHER}.tmp-eBpro" 2>/dev/null && mv -f "${CAP_LAUNCHER}.tmp-eBpro" "$CAP_LAUNCHER" 2>/dev/null; then
+      : # swap complete (wrapper in place, original preserved as .orig-eBpro)
+    else
+      cap_warn "could not install the capture wrapper over $CAP_LAUNCHER — swap SKIPPED (original launcher intact, backup left at .orig-eBpro)"
+      rm -f "${CAP_LAUNCHER}.tmp-eBpro" 2>/dev/null || true
+    fi
+  else
+    cap_warn "could not write the wrapper temp file next to $CAP_LAUNCHER — swap SKIPPED (no partial state)"
+  fi
+fi
+
+# --- (2) procmon: container-side /proc polling (no SYS_PTRACE needed) --------
+if [ "$CAPTURE_PROCMON" = "1" ]; then
+  if mkdir "$CAPTURE_DIR/.procmon.lock" 2>/dev/null; then
+    (
+      CAP_I=0
+      while [ "$CAP_I" -lt 360 ]; do
+        {
+          echo "=== procmon $(date -Is 2>/dev/null || date) ==="
+          for cap_d in /proc/[0-9]*; do
+            cap_pid="${cap_d#/proc/}"
+            cap_cmd=$(tr '\0' ' ' < "$cap_d/cmdline" 2>/dev/null)
+            [ -n "$cap_cmd" ] || continue
+            echo "$cap_pid $cap_cmd"
+          done
+        } >> "$CAPTURE_DIR/procmon.log" 2>/dev/null
+        sleep 15
+        CAP_I=$(( CAP_I + 1 ))
+      done
+    ) >/dev/null 2>&1 &
+  else
+    : # sampler already armed by an earlier BASH_ENV source (idempotent)
+  fi
+fi
+EBPRO_CAPTURE_PRE_EOF
+    then
+      DOCKER_ARGS+=(-e BASH_ENV=/workdir/hang-forensics/captures/pre.bash)
+      DOCKER_ARGS+=(-e EBPRO_CAPTURE_DIR=/workdir/hang-forensics/captures)
+      DOCKER_ARGS+=(-e CAPTURE_CHROME_STDERR="$CAPTURE_CHROME_STDERR")
+      DOCKER_ARGS+=(-e CAPTURE_CHROME_INTERNAL="$CAPTURE_CHROME_INTERNAL")
+      DOCKER_ARGS+=(-e CAPTURE_PROCMON="$CAPTURE_PROCMON")
+      DOCKER_ARGS+=(-e CAPTURE_NETMON="$CAPTURE_NETMON")
+      # Bounded host-side marker poller (P1-2 hard gate). Background subshell:
+      # never blocks or kills the render. Two bounded phases: (1) wait up to
+      # 120 s for the render container to exist (docker run starts right after
+      # this unit, --name "$RENDER_CONTAINER"; the marker short-circuits it),
+      # then (2) the marker poll proper — 5 s interval, 120 s HARD CAP. A
+      # missing marker means the BASH_ENV seam silently did NOT engage:
+      # CAPTURE-NOOP, loudly.
+      CAPTURE_MARKER="$CAPTURE_DIR/pre.bash-ran"
+      (
+        set +e
+        CAPTURE_POLL_STEP=5
+        CAPTURE_POLL_MAX=24   # 24 x 5 s = 120 s hard cap on the marker poll
+        CAPTURE_WAIT_MAX=24   # 24 x 5 s = 120 s bound waiting for the container
+        CAPTURE_W=0
+        while [ "$CAPTURE_W" -lt "$CAPTURE_WAIT_MAX" ]; do
+          [ -f "$CAPTURE_MARKER" ] && break
+          docker inspect --format '{{.State.Running}}' "$RENDER_CONTAINER" >/dev/null 2>&1 && break
+          sleep "$CAPTURE_POLL_STEP"
+          CAPTURE_W=$(( CAPTURE_W + 1 ))
+        done
+        CAPTURE_P=0
+        CAPTURE_SEEN=0
+        while [ "$CAPTURE_P" -lt "$CAPTURE_POLL_MAX" ]; do
+          if [ -f "$CAPTURE_MARKER" ]; then
+            CAPTURE_SEEN=1
+            break
+          fi
+          sleep "$CAPTURE_POLL_STEP"
+          CAPTURE_P=$(( CAPTURE_P + 1 ))
+        done
+        if [ "$CAPTURE_SEEN" = "1" ]; then
+          echo "CAPTURE-ENGAGED marker=$CAPTURE_MARKER (knobs=$CAPTURE_KNOBS)"
+        else
+          echo "::warning::CAPTURE-NOOP: marker $CAPTURE_MARKER never appeared within 120 s of the render container starting — the BASH_ENV pre.bash seam did NOT fire; capture instrumentation was a silent no-op this run (knobs=$CAPTURE_KNOBS)"
+        fi
+      ) &
+    else
+      echo "::warning::CAPTURE-CONFIG: could not write $CAPTURE_DIR/pre.bash — capture instrumentation disabled for this run (the render is unaffected)"
+    fi
+  fi
+fi
+# <<< CAPTURE-END
