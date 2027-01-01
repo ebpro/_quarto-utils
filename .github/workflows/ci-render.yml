@@ -30,7 +30,6 @@
 #
 # Requires org secrets (visible to all):
 #   EBPRO_CI_PAT  — fine-grained PAT for cross-repo checkout
-#   CF_API_TOKEN  — Cloudflare API token (Pages:Edit)
 
 name: CI Render
 
